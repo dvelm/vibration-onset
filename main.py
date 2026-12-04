@@ -12,13 +12,13 @@ def mad_sigma(xs):
     return max(1.4826 * median([abs(x - m) for x in xs]), 1e-9)
 
 
-def onset_index(av, base, need):
+def onset_index(series, base, need):
     """First reading clearly above the base that stays above it."""
-    for i in range(1, len(av)):
-        if av[i] > base + need and av[i - 1] <= base + need:
+    for i in range(1, len(series)):
+        if series[i] > base + need and series[i - 1] <= base + need:
             return i
-    for i in range(len(av)):
-        if av[i] > base + need:
+    for i in range(len(series)):
+        if series[i] > base + need:
             return i
     return None
 
@@ -28,7 +28,7 @@ def classify(ts, vs):
     if n < 15:
         return "insufficient_data", None
     lo, med = min(vs), median(vs)
-    # a floor of inactive readings sits far below the working level
+    # an off sensor logs a floor far below the working level, not a baseline
     floor = lo if lo > 0 and med > lo * 3 else 0.0
     cut = floor + (med - floor) * 0.05
     act = [(t, v) for t, v in zip(ts, vs) if v > cut]
@@ -40,25 +40,45 @@ def classify(ts, vs):
     if at[-1] - at[0] < 14:
         return "insufficient_data", None
 
+    # the baseline is the quiet level at the start: drop the top fifth of the
+    # early window so an overshoot or an early rise cannot lift it
     w = max(8, m * 2 // 5)
-    base = median(av[:w])
+    early = sorted(av[:w])[:max(6, int(w * 0.8))]
+    base = median(early)
     late = median(av[-max(6, m // 5):])
-    sig = mad_sigma(av[:w])
+    sig = mad_sigma(early)
     delta = late - base
     scale = max(abs(base), 1e-9)
 
-    # a peak in the middle that comes back down
+    # a peak in the middle that comes back down, and holds for days rather
+    # than a restart's one-reading decay
     p = av.index(max(av))
     peak_drop = av[p] - base
     tail = av[-max(4, m // 6):]
     if 0.1 * m < p < 0.9 * m and peak_drop > max(4 * sig, 0.15 * scale):
+        th = base + max(2.5 * sig, 0.25 * peak_drop)
+        hi = [i for i, v in enumerate(av) if v > th]
+        # one cluster around the peak, not isolated readings days apart
+        run, best = 1, 1
+        for a, b in zip(hi, hi[1:]):
+            run = run + 1 if b - a <= 2 else 1
+            best = max(best, run)
         if abs(median(tail) - base) < max(2 * sig, 0.3 * peak_drop):
-            i = onset_index(av, base, max(2.5 * sig, 0.15 * peak_drop))
-            return "spike_recovery", at[i] if i is not None else at[p]
+            if best >= 3 and hi and at[hi[-1]] - at[hi[0]] >= 2:
+                i = onset_index(av, base, max(2.5 * sig, 0.15 * peak_drop))
+                return "spike_recovery", at[i] if i is not None else at[p]
 
     # is there a persistent level change at all? a drift under an eighth of the
     # level is the brief's negligible drift, however quiet the sensor
     if abs(delta) <= max(3 * sig, 0.12 * scale):
+        # rule C: a departure only at the very end, 2 to 5 readings, too close
+        # to the end to be confirmed, is not enough data rather than no change
+        th = base + max(4 * sig, 0.20 * scale)
+        hi = [i for i, v in enumerate(av) if v > th]
+        if 2 <= len(hi) <= 5 and hi[-1] == m - 1 and hi[0] >= m - 8:
+            last_pre = at[hi[0] - 1] if hi[0] > 0 else at[0]
+            if at[-1] - (last_pre + at[hi[0]]) / 2 < 7:
+                return "insufficient_data", None
         return "no_change", None
     if delta <= 0:
         return "no_change", None
